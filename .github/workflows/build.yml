@@ -1,0 +1,51 @@
+name: Build AMapCarPlayDiag dylib
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          brew install ldid dpkg xz
+
+      - name: Install Theos (with submodules)
+        run: |
+          git clone --depth 1 --recurse-submodules https://github.com/theos/theos.git $HOME/theos
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+
+      - name: Build tweak
+        run: |
+          export THEOS=$HOME/theos
+          cd $GITHUB_WORKSPACE
+          make clean 2>/dev/null || true
+          make -j2
+
+      - name: Locate dylib
+        id: find
+        run: |
+          DYLIB=$(find .theos -type f -name "AMapCarPlayDiag.dylib" | head -1)
+          echo "DYLIB=$DYLIB" >> $GITHUB_OUTPUT
+          test -n "$DYLIB" || { echo "编译失败：未找到 dylib"; exit 1; }
+
+      - name: Stage artifact
+        run: |
+          mkdir -p out
+          cp "${{ steps.find.outputs.DYLIB }}" out/AMapCarPlayDiag.dylib
+          cp AMapCarPlayDiag.plist out/AMapCarPlayDiag.plist
+          DEB=$(find packages -type f -name "*.deb" | head -1)
+          [ -n "$DEB" ] && cp "$DEB" out/ || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AMapCarPlayDiag
+          path: out/*
+          if-no-files-found: error
