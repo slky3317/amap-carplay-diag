@@ -1,0 +1,8 @@
+Package: com.carplay.diag.amap
+Name: AMapCarPlayDiag
+Version: 0.0.1
+Architecture: iphoneos-arm
+Description: 高德 CarPlay 导航元数据诊断 - 检测 setSendsNavigationMetadata 能力
+Maintainer: local
+Author: local
+Section: Tweaks
