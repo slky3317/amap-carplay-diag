@@ -43,20 +43,22 @@ jobs:
             -fuse-ld=lld \
             -Wl,-undefined,dynamic_lookup \
             -framework UIKit -framework Foundation \
-            Tweak.mm -o AMapCarPlayDiag.dylib
-          file AMapCarPlayDiag.dylib || true
-          ls -lh AMapCarPlayDiag.dylib
+            Tweak.mm -o AMapTBT.dylib
+          file AMapTBT.dylib || true
+          ls -lh AMapTBT.dylib
 
       - name: Stage artifact
         run: |
           mkdir -p out
-          cp AMapCarPlayDiag.dylib out/
-          cp AMapCarPlayDiag.plist out/
+          cp AMapTBT.dylib out/
+          cat > out/AMapTBT.plist <<'EOF'
+          { Filter = { Bundles = ( "com.autonavi.amap" ); }; }
+          EOF
           ls -la out/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AMapCarPlayDiag
+          name: AMapTBT
           path: out/*
           if-no-files-found: error

@@ -3,221 +3,183 @@
 #import <dlfcn.h>
 
 // ============================================================
-//  高德 CarPlay 导航元数据 · 诊断 dylib
-//  作用：注入后打开高德，弹窗显示"0x14 能否打开"所需的全部探测结果
-//  纯诊断，不 hook 任何方法，无崩溃风险
+//  高德 CarPlay TBT 抓取器 v2
+//  v1 已证实：iOS 16.2 无 metadata 通道（setter/ivar/官方API全无）
+//  v2 目标：hook CPManeuver / CPTravelEstimates，抓屏幕导航 TBT
+//           用悬浮窗实时显示，验证数据源可用后才做传输
+//  纯 Objective-C，method_setImplementation，无 %hook，可 clang 直编
 // ============================================================
 
-static NSString *const kDiagTitle = @"高德 CarPlay 诊断 v1";
+static NSString *const kTitle = @"高德 TBT 抓取 v2";
 
-#pragma mark - 探测工具
+#pragma mark - 全局状态
 
-static NSString *probeClass(NSString *className) {
-    Class c = NSClassFromString(className);
-    return c ? @"存在" : @"不存在";
-}
+static UILabel *hudLabel = nil;
+static NSInteger capturedCount = 0;
 
-static NSString *probeMethod(NSString *className, NSString *selName) {
-    Class c = NSClassFromString(className);
-    if (!c) return @"类不存在";
+#pragma mark - 安全读取属性（避免依赖具体 SDK header）
+
+static id safeGet(id obj, NSString *selName) {
+    if (!obj) return nil;
     SEL sel = NSSelectorFromString(selName);
-    Method m = class_getInstanceMethod(c, sel);
-    return m ? @"存在" : @"不存在";
+    if (![obj respondsToSelector:sel]) return nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+    return [obj performSelector:sel];
+#pragma clang diagnostic pop
 }
 
-static NSString *probeIvar(NSString *className, NSString *ivarName) {
-    Class c = NSClassFromString(className);
-    if (!c) return @"类不存在";
-    Ivar iv = class_getInstanceVariable(c, ivarName.UTF8String);
-    return iv ? @"存在" : @"不存在";
+static NSString *strOf(id obj) {
+    if (!obj) return @"-";
+    if ([obj isKindOfClass:[NSString class]]) return obj;
+    if ([obj isKindOfClass:[NSAttributedString class]]) return [(NSAttributedString *)obj string];
+    if ([obj isKindOfClass:[NSNumber class]]) return [(NSNumber *)obj stringValue];
+    return [obj description];
 }
 
-// 列出所有 ivar 名（找 sendsNavigationMetadata 的真实字段名）
-static NSString *dumpIvars(NSString *className) {
-    Class c = NSClassFromString(className);
-    if (!c) return @"类不存在";
-    NSMutableArray *hits = [NSMutableArray array];
-    unsigned int count = 0;
-    Ivar *list = class_copyIvarList(c, &count);
-    for (unsigned int i = 0; i < count; i++) {
-        NSString *name = [NSString stringWithUTF8String:ivar_getName(list[i])];
-        if ([name rangeOfString:@"etadata" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-            [name rangeOfString:@"nstrument" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-            [name rangeOfString:@"uidance" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-            [name rangeOfString:@"oute" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            [hits addObject:name];
-        }
-    }
-    free(list);
-    return hits.count ? [hits componentsJoinedByString:@", "] : @"(无相关 ivar)";
+// NSMeasurement<NSUnitLength> → "123 m"
+static NSString *distanceOf(id obj) {
+    if (!obj) return @"-";
+    id value = safeGet(obj, @"doubleValue");
+    id unit = safeGet(obj, @"unit");
+    NSString *symbol = unit ? strOf(safeGet(unit, @"symbol")) : @"m";
+    if (!value) return @"-";
+    double d = [(NSNumber *)value doubleValue];
+    return [NSString stringWithFormat:@"%.0f %@", d, symbol ?: @"m"];
 }
 
-// 列出 CPNavigationSession 所有方法里含 metadata 关键字的
-static NSString *dumpMetadataMethods(void) {
-    Class c = NSClassFromString(@"CPNavigationSession");
-    if (!c) return @"类不存在";
-    NSMutableArray *hits = [NSMutableArray array];
-    unsigned int count = 0;
-    Method *list = class_copyMethodList(c, &count);
-    for (unsigned int i = 0; i < count; i++) {
-        NSString *name = NSStringFromSelector(method_getName(list[i]));
-        if ([name rangeOfString:@"etadata" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            [hits addObject:name];
-        }
-    }
-    free(list);
-    return hits.count ? [hits componentsJoinedByString:@", "] : @"(无 metadata 方法)";
-}
+#pragma mark - 悬浮窗
 
-// 找高德内置的 CarPlay App Extension bundle id
-static NSString *findCarPlayExtensions(void) {
-    NSMutableArray *result = [NSMutableArray array];
-    NSURL *plugInsURL = [[NSBundle mainBundle] builtInPlugInsURL];
-    if (!plugInsURL) return @"(无 PlugIns 目录)";
-    NSArray *items = [[NSFileManager defaultManager] contentsOfDirectoryAtURL:plugInsURL
-                                                  includingPropertiesForKeys:nil
-                                                                     options:0
-                                                                       error:nil];
-    for (NSURL *u in items) {
-        NSBundle *b = [NSBundle bundleWithURL:u];
-        NSString *bid = b.bundleIdentifier ?: @"(未知)";
-        NSString *name = [u lastPathComponent];
-        [result addObject:[NSString stringWithFormat:@"%@ → %@", name, bid]];
-    }
-    return result.count ? [result componentsJoinedByString:@"\n  "] : @"(未找到扩展)";
-}
-
-#pragma mark - 报告生成
-
-static NSString *buildReport(void) {
-    // 尝试加载 CarPlay 框架（若 App 尚未加载）
-    dlopen("/System/Library/Frameworks/CarPlay.framework/CarPlay", RTLD_LAZY);
-
-    UIDevice *dev = [UIDevice currentDevice];
-    NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
-    NSString *bid = info[@"CFBundleIdentifier"] ?: @"?";
-    NSString *ver = info[@"CFBundleShortVersionString"] ?: @"?";
-    NSString *build = info[@"CFBundleVersion"] ?: @"?";
-
-    NSDateFormatter *df = [[NSDateFormatter alloc] init];
-    df.dateFormat = @"HH:mm:ss";
-
-    NSMutableString *r = [NSMutableString string];
-    [r appendFormat:@"检测时间: %@\n", [df stringFromDate:[NSDate date]]];
-    [r appendString:@"━━━━━━━━━━━━━━━━━━\n"];
-    [r appendString:@"✅ dylib 已加载 —— 注入成功\n"];
-    [r appendString:@"━━━━━━━━━━━━━━━━━━\n\n"];
-
-    [r appendFormat:@"iOS: %@\n", dev.systemVersion];
-    [r appendFormat:@"App: %@\n", bid];
-    [r appendFormat:@"版本: %@ (%@)\n\n", ver, build];
-
-    [r appendString:@"【CarPlay 类】\n"];
-    [r appendFormat:@"  CPNavigationSession: %@\n", probeClass(@"CPNavigationSession")];
-    [r appendFormat:@"  CPMapTemplate: %@\n", probeClass(@"CPMapTemplate")];
-    [r appendFormat:@"  CPManeuver: %@\n", probeClass(@"CPManeuver")];
-    [r appendFormat:@"  CPTravelEstimates: %@\n", probeClass(@"CPTravelEstimates")];
-    [r appendFormat:@"  CPTrip: %@\n\n", probeClass(@"CPTrip")];
-
-    [r appendString:@"【关键能力探测 · 决定 0x14 能否打开】\n"];
-    [r appendFormat:@"  setSendsNavigationMetadata:: %@\n",
-        probeMethod(@"CPNavigationSession", @"setSendsNavigationMetadata:")];
-    [r appendFormat:@"  sendsNavigationMetadata (getter): %@\n",
-        probeMethod(@"CPNavigationSession", @"sendsNavigationMetadata")];
-    [r appendFormat:@"  ivar _sendsNavigationMetadata: %@\n",
-        probeIvar(@"CPNavigationSession", @"_sendsNavigationMetadata")];
-    [r appendFormat:@"  startNavigationSessionForTrip:: %@\n",
-        probeMethod(@"CPMapTemplate", @"startNavigationSessionForTrip:")];
-    [r appendFormat:@"  mapTemplateShouldProvideNavigationMetadata:: %@\n\n",
-        probeMethod(@"CPMapTemplate", @"mapTemplateShouldProvideNavigationMetadata:")];
-
-    [r appendString:@"【CPNavigationSession 相关 ivar】\n"];
-    [r appendFormat:@"  %@\n\n", dumpIvars(@"CPNavigationSession")];
-
-    [r appendString:@"【含 metadata 的方法】\n"];
-    [r appendFormat:@"  %@\n\n", dumpMetadataMethods()];
-
-    [r appendString:@"【CarPlay 扩展 bundle id】\n"];
-    [r appendFormat:@"  %@\n\n", findCarPlayExtensions()];
-
-    // 结论
-    NSString *setter = probeMethod(@"CPNavigationSession", @"setSendsNavigationMetadata:");
-    NSString *ivar = probeIvar(@"CPNavigationSession", @"_sendsNavigationMetadata");
-    [r appendString:@"【结论】\n"];
-    if ([setter isEqualToString:@"存在"]) {
-        [r appendString:@"  ✅ setter 存在 → 可直接 hook 强制置 YES，方案可行"];
-    } else if ([ivar isEqualToString:@"存在"]) {
-        [r appendString:@"  ⚠️ 仅 ivar 存在 → 可用 KVC 直接改值，方案可行"];
-    } else {
-        [r appendString:@"  ❌ setter/ivar 都无 → 16.2 系统框架不支持，需走 TBT 组装方案"];
-    }
-
-    return r;
-}
-
-#pragma mark - 弹窗
-
-static UIViewController *topViewController(void) {
-    UIViewController *top = nil;
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if (scene.activationState == UISceneActivationStateForegroundActive &&
-                [scene isKindOfClass:[UIWindowScene class]]) {
-                for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                    if (w.isKeyWindow) { top = w.rootViewController; break; }
+static void ensureHUD(void) {
+    if (hudLabel && hudLabel.superview) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *win = nil;
+        if (@available(iOS 13.0, *)) {
+            for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+                if (scene.activationState == UISceneActivationStateForegroundActive &&
+                    [scene isKindOfClass:[UIWindowScene class]]) {
+                    for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                        if (w.isKeyWindow) { win = w; break; }
+                    }
                 }
             }
+        } else {
+            win = [UIApplication sharedApplication].keyWindow;
         }
-    } else {
-        top = [UIApplication sharedApplication].keyWindow.rootViewController;
-    }
-    while (top.presentedViewController) top = top.presentedViewController;
-    return top;
+        if (!win) return;
+        if (!hudLabel) {
+            hudLabel = [[UILabel alloc] init];
+            hudLabel.numberOfLines = 0;
+            hudLabel.font = [UIFont fontWithName:@"Menlo" size:11];
+            hudLabel.textColor = [UIColor whiteColor];
+            hudLabel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.72];
+            hudLabel.layer.cornerRadius = 6;
+            hudLabel.clipsToBounds = YES;
+            hudLabel.tag = 882377;
+        }
+        [hudLabel removeFromSuperview];
+        [win addSubview:hudLabel];
+        CGFloat top = win.safeAreaInsets.top + 6;
+        hudLabel.frame = CGRectMake(8, top, win.bounds.size.width - 16, 150);
+        hudLabel.text = @"等待导航数据…\n(启动高德 CarPlay 导航后自动刷新)";
+    });
 }
 
-static void showDiagnostic(void) {
-    NSString *report = buildReport();
-    NSLog(@"[AMapCarPlayDiag] >>> BEGIN\n%@\n<<< END", report);
+static void updateHUD(NSString *line) {
+    capturedCount++;
+    NSString *head = [NSString stringWithFormat:@"✅ 已抓到 TBT ×%ld\n", (long)capturedCount];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ensureHUD();
+        if (hudLabel) {
+            hudLabel.text = [head stringByAppendingString:line];
+        }
+    });
+    NSLog(@"[AMapTBT] %@", line);
+}
 
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:kDiagTitle
-                                                                  message:report
-                                                           preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"复制报告"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *a) {
-        [UIPasteboard generalPasteboard].string = report;
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"关闭"
-                                              style:UIAlertActionStyleCancel
-                                            handler:nil]];
+#pragma mark - Hook 实现
 
-    UIViewController *top = topViewController();
-    if (top) {
-        [top presentViewController:alert animated:YES completion:nil];
-    } else {
-        // 兜底：延迟再试一次
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            UIViewController *t2 = topViewController();
-            if (t2) [t2 presentViewController:alert animated:YES completion:nil];
-        });
+// CPNavigationSession / CPMapTemplate: updateTravelEstimates:forManeuver:
+// 参数: (self, _cmd, CPTravelEstimates *estimates, CPManeuver *maneuver)
+static void hook_updateEstimates(id self, SEL _cmd, id estimates, id maneuver) {
+    @autoreleasepool {
+        NSMutableString *s = [NSMutableString string];
+        NSString *instruction = strOf(safeGet(maneuver, @"instruction"));
+        NSString *attributed = strOf(safeGet(maneuver, @"attributedInstruction"));
+        id mType = safeGet(maneuver, @"maneuverType");
+        id distRemain = safeGet(estimates, @"distanceRemaining");
+        id timeRemain = safeGet(estimates, @"timeRemaining");
+        [s appendFormat:@"指令: %@\n", (instruction.length > 2 ? instruction : attributed)];
+        [s appendFormat:@"转向type: %@ | 距下一: %@ | 剩余: %@秒\n",
+            strOf(mType), distanceOf(distRemain), strOf(timeRemain)];
+        updateHUD(s);
     }
 }
 
-#pragma mark - 入口（无 %hook，纯 constructor，零崩溃风险）
+// CPManeuver: setInstruction: / setAttributedInstruction:
+static void hook_setInstruction(id self, SEL _cmd, id value) {
+    @autoreleasepool {
+        NSString *line = [NSString stringWithFormat:@"[Maneuver指令] %@\n类: %@", strOf(value), NSStringFromClass([self class])];
+        updateHUD(line);
+    }
+}
 
-__attribute__((constructor)) static void AMapCarPlayDiagInit(void) {
-    NSLog(@"[AMapCarPlayDiag] dylib loaded, waiting for active...");
-    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
-                                                      object:nil
-                                                       queue:[NSOperationQueue mainQueue]
-                                                  usingBlock:^(NSNotification *note) {
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                showDiagnostic();
-            });
-        });
-    }];
+// CPManeuver: setManeuverType:
+static void hook_setManeuverType(id self, SEL _cmd, NSInteger type) {
+    @autoreleasepool {
+        NSString *line = [NSString stringWithFormat:@"[转向type] %ld\n类: %@", (long)type, NSStringFromClass([self class])];
+        updateHUD(line);
+    }
+}
+
+#pragma mark - Hook 安装（安全 swizzle）
+
+static void swizzleMethod(NSString *className, NSString *selName, IMP newImp) {
+    Class cls = NSClassFromString(className);
+    if (!cls) { NSLog(@"[AMapTBT] 类不存在: %@", className); return; }
+    SEL sel = NSSelectorFromString(selName);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) { NSLog(@"[AMapTBT] 方法不存在: %@ %@", className, selName); return; }
+    const char *types = method_getTypeEncoding(m);
+    IMP orig = method_getImplementation(m);
+    if (class_addMethod(cls, sel, newImp, types)) {
+        Class sup = class_getSuperclass(cls);
+        Method sm = sup ? class_getInstanceMethod(sup, sel) : NULL;
+        orig = sm ? method_getImplementation(sm) : NULL;
+    } else {
+        orig = method_setImplementation(m, newImp);
+    }
+    (void)orig;
+    NSLog(@"[AMapTBT] hook 成功: %@ %@", className, selName);
+}
+
+#pragma mark - 入口
+
+__attribute__((constructor)) static void AMapTBTInit(void) {
+    NSLog(@"[AMapTBT] v2 dylib loaded");
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        dlopen("/System/Library/Frameworks/CarPlay.framework/CarPlay", RTLD_LAZY);
+
+        // 主 hook：导航会话更新估计 + maneuver
+        swizzleMethod(@"CPNavigationSession", @"updateTravelEstimates:forManeuver:", (IMP)hook_updateEstimates);
+        swizzleMethod(@"CPMapTemplate", @"updateTravelEstimates:forManeuver:", (IMP)hook_updateEstimates);
+
+        // 兜底 hook：maneuver 属性 setter
+        swizzleMethod(@"CPManeuver", @"setInstruction:", (IMP)hook_setInstruction);
+        swizzleMethod(@"CPManeuver", @"setAttributedInstruction:", (IMP)hook_setInstruction);
+        swizzleMethod(@"CPManeuver", @"setManeuverType:", (IMP)hook_setManeuverType);
+
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                        object:nil queue:[NSOperationQueue mainQueue]
+                   usingBlock:^(NSNotification *note) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ ensureHUD(); });
+        }];
+        ensureHUD();
+
+        NSLog(@"[AMapTBT] hooks installed");
+    });
 }
