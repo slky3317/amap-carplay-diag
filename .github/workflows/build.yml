@@ -33,11 +33,14 @@ jobs:
       - name: Build dylib
         run: |
           cd $GITHUB_WORKSPACE
+          which ld.lld || true
           clang -dynamiclib \
             -target arm64-apple-ios14.0 \
             -isysroot "$SDK" \
             -fobjc-arc \
             -fobjc-runtime=ios-14.0 \
+            -fuse-ld=lld \
+            -Wl,-undefined,dynamic_lookup \
             -framework UIKit -framework Foundation \
             Tweak.xm -o AMapCarPlayDiag.dylib
           file AMapCarPlayDiag.dylib || true
