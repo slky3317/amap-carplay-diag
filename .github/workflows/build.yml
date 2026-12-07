@@ -1,7 +1,7 @@
 name: Build AMapCarPlayDiag dylib
 
 # push 到 main 自动触发，也可在 Actions 页手动触发
-# 账号无法分配 macOS runner，改为 Ubuntu + Theos + iOS SDK 交叉编译
+# 不用 apt / Theos / ldid：直接用 runner 自带 clang + iOS SDK 编译
 on:
   push:
     branches: [ main ]
@@ -14,60 +14,40 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install build tools
+      - name: Check toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential clang fakeroot rsync curl perl zip git \
-            libxml2 libtinfo6 libssl-dev zlib1g-dev dpkg xz-utils
-          sudo apt-get install -y ldid || true
-          if ! command -v ldid >/dev/null 2>&1; then
-            git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
-            make -C /tmp/ldid
-            sudo install -m 755 /tmp/ldid/ldid /usr/local/bin/ldid
-          fi
           echo "clang: $(clang --version | head -1)"
-          echo "ldid: $(ldid -h 2>&1 | head -1 || true)"
+          echo "make: $(make --version | head -1)"
+          echo "git: $(git --version)"
 
-      - name: Install Theos
+      - name: Get iOS SDK
         run: |
-          git clone --depth 1 --recurse-submodules https://github.com/theos/theos.git $HOME/theos
-          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git $HOME/sdks
+          cd $HOME/sdks
+          git sparse-checkout set iPhoneOS16.5.sdk
+          SDK="$HOME/sdks/iPhoneOS16.5.sdk"
+          test -d "$SDK/System/Library/Frameworks/UIKit.framework" || { echo "SDK 不完整"; exit 1; }
+          echo "SDK=$SDK" >> $GITHUB_ENV
+          echo "SDK=$SDK"
 
-      - name: Install iOS SDK
+      - name: Build dylib
         run: |
-          if git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git $HOME/theos/sdks; then
-            cd $HOME/theos/sdks
-            git sparse-checkout set iPhoneOS16.5.sdk
-          else
-            rm -rf $HOME/theos/sdks
-            git clone --depth 1 https://github.com/theos/sdks.git $HOME/theos/sdks
-          fi
-          ls -d $HOME/theos/sdks/iPhoneOS*.sdk
-
-      - name: Build tweak
-        run: |
-          export THEOS=$HOME/theos
           cd $GITHUB_WORKSPACE
-          make clean 2>/dev/null || true
-          make -j2 SDKVERSION=16.5
-
-      - name: Locate dylib
-        id: find
-        run: |
-          echo "=== 编译产物 ==="
-          find .theos packages -type f \( -name "*.dylib" -o -name "*.deb" \) 2>/dev/null
-          DYLIB=$(find .theos -type f -name "AMapCarPlayDiag.dylib" | head -1)
-          echo "DYLIB=$DYLIB" >> $GITHUB_OUTPUT
-          test -n "$DYLIB" || { echo "编译失败：未找到 dylib"; exit 1; }
+          clang -dynamiclib \
+            -target arm64-apple-ios14.0 \
+            -isysroot "$SDK" \
+            -fobjc-arc \
+            -fobjc-runtime=ios-14.0 \
+            -framework UIKit -framework Foundation \
+            Tweak.xm -o AMapCarPlayDiag.dylib
+          file AMapCarPlayDiag.dylib || true
+          ls -lh AMapCarPlayDiag.dylib
 
       - name: Stage artifact
         run: |
           mkdir -p out
-          cp "${{ steps.find.outputs.DYLIB }}" out/AMapCarPlayDiag.dylib
-          cp AMapCarPlayDiag.plist out/AMapCarPlayDiag.plist
-          DEB=$(find packages -type f -name "*.deb" | head -1)
-          [ -n "$DEB" ] && cp "$DEB" out/ || true
-          echo "=== 待上传 ==="
+          cp AMapCarPlayDiag.dylib out/
+          cp AMapCarPlayDiag.plist out/
           ls -la out/
 
       - name: Upload artifact
