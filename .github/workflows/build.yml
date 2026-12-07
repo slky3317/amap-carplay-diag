@@ -34,7 +34,8 @@ jobs:
         run: |
           cd $GITHUB_WORKSPACE
           which ld.lld || true
-          clang -dynamiclib \
+          cp Tweak.xm Tweak.mm
+          clang -x objective-c++ -dynamiclib \
             -target arm64-apple-ios14.0 \
             -isysroot "$SDK" \
             -fobjc-arc \
@@ -42,7 +43,7 @@ jobs:
             -fuse-ld=lld \
             -Wl,-undefined,dynamic_lookup \
             -framework UIKit -framework Foundation \
-            Tweak.xm -o AMapCarPlayDiag.dylib
+            Tweak.mm -o AMapCarPlayDiag.dylib
           file AMapCarPlayDiag.dylib || true
           ls -lh AMapCarPlayDiag.dylib
 
