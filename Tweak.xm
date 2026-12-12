@@ -4,37 +4,44 @@
 #import <ifaddrs.h>
 #import <arpa/inet.h>
 #include <net/if.h>
+#include <string.h>
 
 // ============================================================
-//  高德 CarPlay TBT 抓取器 v5  (诊断版)
+//  高德 CarPlay TBT 抓取器 v5.1  (诊断版)
 //  v1: 证实 iOS16.2 无 metadata 通道
 //  v2: hook CPManeuver 抓到真实 TBT（859m寺慈线 / 指令←）
 //  v3: +UDP 发送，但误删 setter hook
-//  v4: 恢复 setter hook，但 length>1 把单字符指令"←"当空值过滤 → 仍全空
-//  v5: 【修复】length>1 → length>0，单字符指令也接受
-//      【诊断】HUD 分项显示 setter/estimates/type 各自触发次数与原始值，
-//              一次装机即可判断：真数据被过滤 vs hook 没抓到
+//  v4: 恢复 setter hook，但 length>1 把单字符指令"←"当空值过滤
+//  v5: length>1 → length>0；HUD 分项诊断
+//  v5.1【核心修复】numOf 用 NSInvocation 取 NSMeasurement.doubleValue
+//       —— v5 用 performSelector 取 C double 标量恒失败 → dist=-1
+//       实测原始数据 value:174/130/87 unit:m 是真值，只是没取出来
+//  v5.1【诊断增强】转储 maneuver / estimates 对象内部 ivar，
+//       一次装机即可定位 instruction 到底藏在哪个字段
 // ============================================================
 
-static NSString *const kTitle = @"高德TBT v5诊断";
+static NSString *const kTitle = @"高德TBT v5.1 诊断";
 static const int kUDPPort = 8899;
 
 #pragma mark - 全局状态（分项诊断）
 static UILabel *hudLabel = nil;
 
-// 各 hook 触发次数 + 原始值（诊断用）
 static NSInteger setterHits = 0;
 static NSString *setterRaw = @"(未触发)";
 static NSInteger estHits = 0;
 static NSString *estRawDist = @"-";
-static NSString *estRawInst = @"(未触发)";
+static NSString *estRawInst = @"-";
 static NSInteger typeHits = 0;
 static NSInteger lastType = -1;
+
+// v5.1 对象内部转储
+static NSString *maneuverDump = @"(未dump)";
+static NSString *estimatesDump = @"(未dump)";
 
 // hook 安装状态
 static NSMutableString *hookStatus = nil;
 
-// 实际发包用（任一 hook 抓到真值即更新）
+// 实际发包用
 static NSString *cachedInstruction = @"-";
 static NSInteger cachedTurnType = -1;
 static double cachedDist = -1;
@@ -61,16 +68,58 @@ static NSString *strOf(id obj) {
     return [obj description];
 }
 
-// NSMeasurement → double
+// 【v5.1 核心修复】取数值：兼容 NSMeasurement(doubleValue 返回 C double)
+// 以及 NSNumber / 返回对象型 doubleValue 的情况
 static double numOf(id obj) {
     if (!obj) return -1;
     if ([obj isKindOfClass:[NSNumber class]]) return [(NSNumber *)obj doubleValue];
-    id v = safeGet(obj, @"doubleValue");
-    if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v doubleValue];
+    SEL sel = @selector(doubleValue);
+    if ([obj respondsToSelector:sel]) {
+        NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
+        const char *ret = [sig methodReturnType];
+        if (ret && strcmp(ret, "d") == 0) {
+            // NSMeasurement.doubleValue → C double（v5 用 performSelector 取不到）
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+            [inv setSelector:sel];
+            [inv invokeWithTarget:obj];
+            double d = -1;
+            [inv getReturnValue:&d];
+            return d;
+        }
+        if (ret && ret[0] == '@') {
+            id v = safeGet(obj, @"doubleValue");
+            if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v doubleValue];
+        }
+    }
     return -1;
 }
 
-#pragma mark - UDP 自适应发送（保持 v3/v4）
+// 【v5.1 诊断】转储对象内部对象型 ivar（只取 '@' 类型，避免非对象 ivar 崩溃）
+static NSString *dumpObject(id obj) {
+    if (!obj) return @"(nil)";
+    NSMutableString *s = [NSMutableString string];
+    unsigned int n = 0;
+    Ivar *ivars = class_copyIvarList([obj class], &n);
+    for (unsigned int i = 0; i < n; i++) {
+        const char *enc = ivar_getTypeEncoding(ivars[i]);
+        if (!enc || enc[0] != '@') continue;
+        const char *cn = ivar_getName(ivars[i]);
+        if (!cn) continue;
+        NSString *name = [NSString stringWithUTF8String:cn];
+        id val = nil;
+        @try { val = object_getIvar(obj, ivars[i]); }
+        @catch (__unused NSException *e) { val = @"<读取失败>"; }
+        NSString *vs = strOf(val);
+        if (vs.length > 22) vs = [[vs substringToIndex:22] stringByAppendingString:@"…"];
+        [s appendFormat:@"%@=%@  ", name, vs];
+    }
+    free(ivars);
+    if (s.length == 0) [s appendFormat:@"<%@ 无对象ivar>", NSStringFromClass([obj class])];
+    if (s.length > 360) s = [NSMutableString stringWithString:[s substringToIndex:360]];
+    return s;
+}
+
+#pragma mark - UDP 自适应发送
 static void sendTBTUDP(NSString *json) {
     const char *payload = [json UTF8String];
     size_t len = strlen(payload);
@@ -108,7 +157,7 @@ static void sendTBTUDP(NSString *json) {
     sentCount++;
 }
 
-#pragma mark - 悬浮窗（分项诊断）
+#pragma mark - 悬浮窗
 static void ensureHUD(void) {
     if (hudLabel && hudLabel.superview) return;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -131,7 +180,7 @@ static void ensureHUD(void) {
             hudLabel.numberOfLines = 0;
             hudLabel.font = [UIFont fontWithName:@"Menlo" size:9];
             hudLabel.textColor = [UIColor whiteColor];
-            hudLabel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.78];
+            hudLabel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.80];
             hudLabel.layer.cornerRadius = 6;
             hudLabel.clipsToBounds = YES;
             hudLabel.tag = 882377;
@@ -139,7 +188,7 @@ static void ensureHUD(void) {
         [hudLabel removeFromSuperview];
         [win addSubview:hudLabel];
         CGFloat top = win.safeAreaInsets.top + 6;
-        hudLabel.frame = CGRectMake(8, top, win.bounds.size.width - 16, 250);
+        hudLabel.frame = CGRectMake(8, top, win.bounds.size.width - 16, 420);
         hudLabel.text = @"等待 hook 触发…\n(启动高德 CarPlay 导航后自动刷新)";
     });
 }
@@ -149,14 +198,16 @@ static void refreshHUD(void) {
         ensureHUD();
         if (!hudLabel) return;
         NSMutableString *t = [NSMutableString string];
-        [t appendFormat:@"✅ 高德TBT v5 诊断\n"];
+        [t appendFormat:@"✅ 高德TBT v5.1 诊断\n"];
         [t appendFormat:@"setter×%ld [%@]\n", (long)setterHits, setterRaw];
-        [t appendFormat:@"estimates×%ld\n  dist=%@ inst=%@\n", (long)estHits, estRawDist, estRawInst];
+        [t appendFormat:@"estimates×%ld\n  dist=%@\n", (long)estHits, estRawDist];
         [t appendFormat:@"type×%ld = %ld\n", (long)typeHits, (long)lastType];
-        [t appendFormat:@"━━━━━━━━━━\n"];
-        [t appendFormat:@"发包×%ld\n指令:%@ type:%ld 距:%.0fm\n",
+        [t appendFormat:@"━━ 发包 ━━\n"];
+        [t appendFormat:@"×%ld 指令:%@ type:%ld 距:%.0fm\n",
             (long)sentCount, cachedInstruction, (long)cachedTurnType, cachedDist];
-        [t appendFormat:@"%@", lastJson];
+        [t appendFormat:@"%@\n", lastJson];
+        [t appendFormat:@"━━ maneuver ━━\n%@\n", maneuverDump];
+        [t appendFormat:@"━━ estimates ━━\n%@\n", estimatesDump];
         hudLabel.text = t;
     });
 }
@@ -164,7 +215,6 @@ static void refreshHUD(void) {
 #pragma mark - 统一发包
 static void emitTBT(NSString *trigger) {
     @autoreleasepool {
-        // 【v5 修复】length>1 → length>0，允许单字符指令 "←" "→"
         NSString *inst = (cachedInstruction.length > 0) ? cachedInstruction : @"-";
         NSString *esc = [[inst stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
                           stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
@@ -173,7 +223,7 @@ static void emitTBT(NSString *trigger) {
             @"{\"inst\":\"%@\",\"type\":%ld,\"dist\":%.0f,\"src\":\"amap\",\"ts\":%lld}",
             esc, (long)cachedTurnType, cachedDist, ts];
         lastJson = [NSString stringWithFormat:@"来源:%@ | %@", trigger, json];
-        NSLog(@"[AMapTBT] v5 emit(%@) json=%@", trigger, json);
+        NSLog(@"[AMapTBT] v5.1 emit(%@) json=%@", trigger, json);
         sendTBTUDP(json);
         refreshHUD();
     }
@@ -186,8 +236,19 @@ static void hook_updateEstimates(id self, SEL _cmd, id estimates, id maneuver) {
     @autoreleasepool {
         estHits++;
         id distObj = safeGet(estimates, @"distanceRemaining");
-        double dist = numOf(distObj);
-        estRawDist = (dist >= 0) ? [NSString stringWithFormat:@"%.0f", dist] : strOf(distObj);
+        double dist = numOf(distObj);           // 【v5.1 修复】真实距离
+        estRawDist = (dist >= 0) ? [NSString stringWithFormat:@"%.0fm ←%@", dist, NSStringFromClass([distObj class])]
+                                 : strOf(distObj);
+
+        // 【v5.1 诊断】首次转储对象内部，定位 instruction 字段
+        if ([maneuverDump isEqualToString:@"(未dump)"]) {
+            maneuverDump = dumpObject(maneuver);
+            NSLog(@"[AMapTBT] v5.1 maneuver dump: %@", maneuverDump);
+        }
+        if ([estimatesDump isEqualToString:@"(未dump)"]) {
+            estimatesDump = dumpObject(estimates);
+            NSLog(@"[AMapTBT] v5.1 estimates dump: %@", estimatesDump);
+        }
 
         NSString *instruction = strOf(safeGet(maneuver, @"instruction"));
         NSString *attributed = strOf(safeGet(maneuver, @"attributedInstruction"));
@@ -195,11 +256,10 @@ static void hook_updateEstimates(id self, SEL _cmd, id estimates, id maneuver) {
         estRawInst = inst;
 
         if (dist >= 0) cachedDist = dist;
-        // 【v5 修复】length>0，单字符 "←" 也接受
         if (inst.length > 0 && ![inst isEqualToString:@"-"]) {
             cachedInstruction = inst;
         }
-        NSLog(@"[AMapTBT] v5 estimates dist=%.0f inst=%@", dist, inst);
+        NSLog(@"[AMapTBT] v5.1 estimates dist=%.0f inst=%@", dist, inst);
         emitTBT(@"estimates");
     }
 }
@@ -210,11 +270,13 @@ static void hook_setInstruction(id self, SEL _cmd, id value) {
         NSString *s = strOf(value);
         setterHits++;
         setterRaw = (s.length > 0) ? s : @"(空)";
-        // 【v5 修复】length>0，单字符 "←" 也接受
+        if ([maneuverDump isEqualToString:@"(未dump)"]) {
+            maneuverDump = dumpObject(self);
+        }
         if (s.length > 0 && ![s isEqualToString:@"-"]) {
             cachedInstruction = s;
         }
-        NSLog(@"[AMapTBT] v5 setter指令=[%@]", s);
+        NSLog(@"[AMapTBT] v5.1 setter指令=[%@]", s);
         emitTBT(@"setter");
     }
 }
@@ -224,11 +286,11 @@ static void hook_setManeuverType(id self, SEL _cmd, NSInteger type) {
     typeHits++;
     lastType = type;
     cachedTurnType = type;
-    NSLog(@"[AMapTBT] v5 maneuverType=%ld", (long)type);
+    NSLog(@"[AMapTBT] v5.1 maneuverType=%ld", (long)type);
     refreshHUD();
 }
 
-#pragma mark - Hook 安装（安全 swizzle + 状态记录）
+#pragma mark - Hook 安装
 static void swizzleMethod(NSString *className, NSString *selName, IMP newImp) {
     Class cls = NSClassFromString(className);
     if (!cls) {
@@ -245,7 +307,7 @@ static void swizzleMethod(NSString *className, NSString *selName, IMP newImp) {
     }
     const char *types = method_getTypeEncoding(m);
     if (class_addMethod(cls, sel, newImp, types)) {
-        // 方法来自父类，子类新增覆盖
+        // 父类方法，子类新增覆盖
     } else {
         method_setImplementation(m, newImp);
     }
@@ -256,7 +318,7 @@ static void swizzleMethod(NSString *className, NSString *selName, IMP newImp) {
 #pragma mark - 入口
 __attribute__((constructor)) static void AMapTBTInit(void) {
     hookStatus = [NSMutableString string];
-    NSLog(@"[AMapTBT] v5 dylib loaded (UDP %d)", kUDPPort);
+    NSLog(@"[AMapTBT] v5.1 dylib loaded (UDP %d)", kUDPPort);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         dlopen("/System/Library/Frameworks/CarPlay.framework/CarPlay", RTLD_LAZY);
@@ -273,7 +335,7 @@ __attribute__((constructor)) static void AMapTBTInit(void) {
                            dispatch_get_main_queue(), ^{ ensureHUD(); });
         }];
         ensureHUD();
-        NSLog(@"[AMapTBT] v5 hooks installed: %@", hookStatus);
+        NSLog(@"[AMapTBT] v5.1 hooks installed: %@", hookStatus);
         refreshHUD();
     });
 }
