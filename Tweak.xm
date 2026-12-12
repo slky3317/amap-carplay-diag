@@ -132,8 +132,8 @@ static int maneuverTypeOf(id maneuver) {
     Ivar iv = class_getInstanceVariable([maneuver class], "maneuverType");
     if (!iv) iv = class_getInstanceVariable([maneuver class], "_maneuverType");
     if (iv) {
-        void *base = (__bridge void *)maneuver;
-        unsigned char c = *((unsigned char *)(base + ivar_getOffset(iv)));
+        unsigned char *base = (unsigned char *)(__bridge void *)maneuver;
+        unsigned char c = *(base + ivar_getOffset(iv));
         return (int)c;
     }
     return -1;
