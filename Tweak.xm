@@ -17,7 +17,7 @@
 //    【保留】指令文字(v5.2)、距离(v5.1)、symbolSet、estimates 全量 dump
 // ============================================================
 
-static NSString *const kTitle = @"高德TBT v5.4 转向修复+全量";
+static NSString *const kTitle = @"高德TBT v5.5 保真修复+全量";
 static const int kUDPPort = 8899;
 
 #pragma mark - 全局状态
@@ -46,6 +46,14 @@ static double cachedETA = -1;              // 全程预计剩余秒
 static NSInteger sentCount = 0;
 static NSString *lastJson = @"尚未发送";
 static NSMutableString *hookStatus = nil;
+
+// 【v5.5 核心】保存原始 IMP，hook 必须先调原方法再旁路抓数据
+// 否则会吃掉高德对 CarPlay 屏幕的更新，导致卡片距离不动 / 时间错乱
+static IMP origEstManeuver = NULL;   // CPNavigationSession or CPMapTemplate
+static IMP origEstTrip = NULL;
+static IMP origSetInstruction = NULL;
+static IMP origSetAttributedInstruction = NULL;
+static IMP origSetManeuverType = NULL;
 
 #pragma mark - 安全读取
 static id safeGet(id obj, NSString *selName) {
@@ -272,7 +280,7 @@ static void refreshHUD(void) {
         ensureHUD();
         if (!hudLabel) return;
         NSMutableString *t = [NSMutableString string];
-        [t appendFormat:@"✅ 高德TBT v5.4 转向修复\n"];
+        [t appendFormat:@"✅ 高德TBT v5.5 保真修复\n"];
         [t appendFormat:@"est×%ld trip×%ld rawType=%ld type=%ld\n",
             (long)estHits, (long)tripHits, (long)cachedRawManeuver, (long)cachedTurnType];
         [t appendFormat:@"dist=%.0f time=%.0f total=%.0f eta=%.0f\n",
@@ -301,7 +309,7 @@ static void emitTBT(NSString *trigger) {
             esc, (long)cachedTurnType, (long)cachedRawManeuver,
             cachedDist, cachedTime, cachedTotal, cachedETA, ts];
         lastJson = [NSString stringWithFormat:@"%@ | %@", trigger, json];
-        NSLog(@"[AMapTBT] v5.4 emit(%@) %@", trigger, json);
+        NSLog(@"[AMapTBT] v5.5 emit(%@) %@", trigger, json);
         sendTBTUDP(json);
         refreshHUD();
     }
@@ -338,6 +346,10 @@ static void digRoutes(id trip) {
 
 #pragma mark - Hook: forManeuver（机动级）
 static void hook_updateEstimates(id self, SEL _cmd, id estimates, id maneuver) {
+    // 【v5.5】先调用原方法，保证 CarPlay 屏幕导航卡片正常更新
+    if (origEstManeuver) {
+        ((void (*)(id, SEL, id, id))origEstManeuver)(self, _cmd, estimates, maneuver);
+    }
     @autoreleasepool {
         estHits++;
 
@@ -378,9 +390,9 @@ static void hook_updateEstimates(id self, SEL _cmd, id estimates, id maneuver) {
             id trip = safeGet(self, @"trip");
             if (!trip) trip = safeGet(self, @"currentTrip");
             tripDump = trip ? dumpAll(trip, 900) : @"(self无trip属性)";
-            NSLog(@"[AMapTBT] v5.4 mt=%d turnId=%d est=%@", mt, (int)cachedTurnType, estDump);
-            NSLog(@"[AMapTBT] v5.4 maneuver=%@", maneuverDump);
-            NSLog(@"[AMapTBT] v5.4 route=%@", routeDump);
+            NSLog(@"[AMapTBT] v5.5 mt=%d turnId=%d est=%@", mt, (int)cachedTurnType, estDump);
+            NSLog(@"[AMapTBT] v5.5 maneuver=%@", maneuverDump);
+            NSLog(@"[AMapTBT] v5.5 route=%@", routeDump);
         }
 
         emitTBT(@"estimates");
@@ -389,6 +401,10 @@ static void hook_updateEstimates(id self, SEL _cmd, id estimates, id maneuver) {
 
 #pragma mark - Hook: forTrip（全程级）
 static void hook_updateEstimatesTrip(id self, SEL _cmd, id estimates, id trip) {
+    // 【v5.5】先调用原方法，保证 CarPlay 全程导航卡片正常更新
+    if (origEstTrip) {
+        ((void (*)(id, SEL, id, id))origEstTrip)(self, _cmd, estimates, trip);
+    }
     @autoreleasepool {
         tripHits++;
         // 全程剩余距离(若 estimates 真带)
@@ -408,22 +424,42 @@ static void hook_updateEstimatesTrip(id self, SEL _cmd, id estimates, id trip) {
 }
 
 static void hook_setInstruction(id self, SEL _cmd, id value) {
+    // 【v5.5】先调原方法，保证 maneuver 指令正常设置
+    if (origSetInstruction) {
+        ((void (*)(id, SEL, id))origSetInstruction)(self, _cmd, value);
+    }
     @autoreleasepool {
         setterHits++;
         NSString *s = flatten(value, 0);
         if (s.length > 0) cachedInstruction = s;
-        NSLog(@"[AMapTBT] v5.4 setter=[%@]", s);
+        NSLog(@"[AMapTBT] v5.5 setter=[%@]", s);
+    }
+}
+
+static void hook_setAttributedInstruction(id self, SEL _cmd, id value) {
+    // 【v5.5】先调原方法
+    if (origSetAttributedInstruction) {
+        ((void (*)(id, SEL, id))origSetAttributedInstruction)(self, _cmd, value);
+    }
+    @autoreleasepool {
+        setterHits++;
+        NSString *s = flatten(value, 0);
+        if (s.length > 0) cachedInstruction = s;
     }
 }
 
 static void hook_setManeuverType(id self, SEL _cmd, NSInteger type) {
+    // 【v5.5】先调原方法，保证转向指令正常设置到 CarPlay
+    if (origSetManeuverType) {
+        ((void (*)(id, SEL, NSInteger))origSetManeuverType)(self, _cmd, type);
+    }
     // 仅计数，不采信（参数按 NSInteger 读会错位成 255，真值从对象读）
     typeHits++;
     lastType = type;
 }
 
 #pragma mark - Hook 安装
-static void swizzleMethod(NSString *className, NSString *selName, IMP newImp) {
+static void swizzleMethod(NSString *className, NSString *selName, IMP newImp, IMP *outOrig) {
     Class cls = NSClassFromString(className);
     if (!cls) {
         [hookStatus appendFormat:@"%@类无 ", className];
@@ -438,28 +474,45 @@ static void swizzleMethod(NSString *className, NSString *selName, IMP newImp) {
         return;
     }
     const char *types = method_getTypeEncoding(m);
+    // 【v5.5】保存原始 IMP（优先父类实现，避免重复 swizzle 覆盖）
+    IMP orig = method_getImplementation(m);
+    if (class_getSuperclass(cls)) {
+        Method pm = class_getInstanceMethod(class_getSuperclass(cls), sel);
+        if (pm) orig = method_getImplementation(pm);
+    }
+    if (outOrig) *outOrig = orig;
     if (class_addMethod(cls, sel, newImp, types)) {
     } else {
         method_setImplementation(m, newImp);
     }
     [hookStatus appendFormat:@"%@✓ ", selName];
-    NSLog(@"[AMapTBT] hook 成功: %@ %@", className, selName);
+    NSLog(@"[AMapTBT] hook 成功: %@ %@ orig=%p", className, selName, orig);
 }
 
 #pragma mark - 入口
 __attribute__((constructor)) static void AMapTBTInit(void) {
     hookStatus = [NSMutableString string];
-    NSLog(@"[AMapTBT] v5.4 dylib loaded (UDP %d)", kUDPPort);
+    NSLog(@"[AMapTBT] v5.5 dylib loaded (UDP %d)", kUDPPort);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         dlopen("/System/Library/Frameworks/CarPlay.framework/CarPlay", RTLD_LAZY);
-        swizzleMethod(@"CPNavigationSession", @"updateTravelEstimates:forManeuver:", (IMP)hook_updateEstimates);
-        swizzleMethod(@"CPMapTemplate", @"updateTravelEstimates:forManeuver:", (IMP)hook_updateEstimates);
-        swizzleMethod(@"CPNavigationSession", @"updateTravelEstimates:forTrip:", (IMP)hook_updateEstimatesTrip);
-        swizzleMethod(@"CPMapTemplate", @"updateTravelEstimates:forTrip:", (IMP)hook_updateEstimatesTrip);
-        swizzleMethod(@"CPManeuver", @"setInstruction:", (IMP)hook_setInstruction);
-        swizzleMethod(@"CPManeuver", @"setAttributedInstruction:", (IMP)hook_setInstruction);
-        swizzleMethod(@"CPManeuver", @"setManeuverType:", (IMP)hook_setManeuverType);
+        // 【v5.5】先取出原始 IMP（hook 内先调原方法），再 swizzle
+        IMP tmp = NULL;
+        // forManeuver: 两个类都装，orig 取第一个成功取到的
+        swizzleMethod(@"CPNavigationSession", @"updateTravelEstimates:forManeuver:", (IMP)hook_updateEstimates, &tmp);
+        if (tmp) origEstManeuver = tmp;
+        swizzleMethod(@"CPMapTemplate", @"updateTravelEstimates:forManeuver:", (IMP)hook_updateEstimates, &tmp);
+        if (tmp && !origEstManeuver) origEstManeuver = tmp;
+        // forTrip
+        tmp = NULL;
+        swizzleMethod(@"CPNavigationSession", @"updateTravelEstimates:forTrip:", (IMP)hook_updateEstimatesTrip, &tmp);
+        if (tmp) origEstTrip = tmp;
+        swizzleMethod(@"CPMapTemplate", @"updateTravelEstimates:forTrip:", (IMP)hook_updateEstimatesTrip, &tmp);
+        if (tmp && !origEstTrip) origEstTrip = tmp;
+        // setters
+        swizzleMethod(@"CPManeuver", @"setInstruction:", (IMP)hook_setInstruction, &origSetInstruction);
+        swizzleMethod(@"CPManeuver", @"setAttributedInstruction:", (IMP)hook_setAttributedInstruction, &origSetAttributedInstruction);
+        swizzleMethod(@"CPManeuver", @"setManeuverType:", (IMP)hook_setManeuverType, &origSetManeuverType);
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                         object:nil queue:[NSOperationQueue mainQueue]
@@ -468,7 +521,7 @@ __attribute__((constructor)) static void AMapTBTInit(void) {
                            dispatch_get_main_queue(), ^{ ensureHUD(); });
         }];
         ensureHUD();
-        NSLog(@"[AMapTBT] v5.4 hooks installed: %@", hookStatus);
+        NSLog(@"[AMapTBT] v5.5 hooks installed: %@", hookStatus);
         refreshHUD();
     });
 }
