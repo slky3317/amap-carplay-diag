@@ -17,11 +17,14 @@
 //    【保留】指令文字(v5.2)、距离(v5.1)、symbolSet、estimates 全量 dump
 // ============================================================
 
-static NSString *const kTitle = @"高德TBT v5.5 保真修复+全量";
+static NSString *const kTitle = @"高德TBT v5.6 折叠HUD";
 static const int kUDPPort = 8899;
 
 #pragma mark - 全局状态
 static UILabel *hudLabel = nil;
+static UIButton *hudToggleBtn = nil;   // 展开/收起切换按钮
+static BOOL hudExpanded = NO;          // 默认收起，避免挡屏幕
+static BOOL hudUserClosed = NO;        // 用户主动隐藏后不再自动弹出
 
 static NSInteger estHits = 0;
 static NSInteger tripHits = 0;
@@ -239,9 +242,56 @@ static void sendTBTUDP(NSString *json) {
     sentCount++;
 }
 
-#pragma mark - 悬浮窗
+#pragma mark - 悬浮窗（可折叠）
+// 布局：收起 = 右上角一个小圆标（不挡视线）；展开 = 卡片面板，点按钮收起
+
+static void applyHUDLayout(void) {
+    if (!hudLabel || !hudLabel.superview) return;
+    UIView *win = hudLabel.superview;
+    CGFloat top = win.safeAreaInsets.top + 6;
+    CGFloat w = win.bounds.size.width;
+
+    if (hudExpanded) {
+        hudLabel.hidden = NO;
+        hudToggleBtn.backgroundColor = [UIColor colorWithRed:0.0 green:0.45 blue:0.85 alpha:0.92];
+        [hudToggleBtn setTitle:@"收起" forState:UIControlStateNormal];
+        hudLabel.frame = CGRectMake(8, top, w - 16, MIN(600, win.bounds.size.height - top - 40));
+        hudToggleBtn.frame = CGRectMake(w - 8 - 54, top + 4, 50, 26);
+    } else {
+        // 收起：文字隐藏，只留一个小胶囊按钮
+        hudLabel.hidden = YES;
+        hudToggleBtn.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
+        [hudToggleBtn setTitle:@"TBT" forState:UIControlStateNormal];
+        hudToggleBtn.frame = CGRectMake(w - 8 - 46, top, 42, 24);
+    }
+    [hudToggleBtn removeFromSuperview];
+    [win addSubview:hudToggleBtn];   // 保证按钮在文字之上
+}
+
+static void refreshHUD(void);   // 前向声明
+
+static void toggleHUDAction(id self, SEL _cmd) {
+    hudExpanded = !hudExpanded;
+    hudUserClosed = !hudExpanded;
+    applyHUDLayout();
+    if (hudExpanded) refreshHUD();
+    NSLog(@"[AMapTBT] HUD %@", hudExpanded ? @"展开" : @"收起");
+}
+
+// 把 toggleHUDAction 注册成 @selector(TBT_toggleHUD) ，让按钮能直接触发
+static void registerToggleSelector(void) {
+    Class c = [UIButton class];
+    SEL s = sel_registerName("TBT_toggleHUD");
+    if (!class_getInstanceMethod(c, s)) {
+        class_addMethod(c, s, (IMP)toggleHUDAction, "v@:");
+    }
+}
+
 static void ensureHUD(void) {
-    if (hudLabel && hudLabel.superview) return;
+    if (hudLabel && hudLabel.superview && hudToggleBtn && hudToggleBtn.superview) {
+        applyHUDLayout();
+        return;
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *win = nil;
         if (@available(iOS 13.0, *)) {
@@ -266,12 +316,26 @@ static void ensureHUD(void) {
             hudLabel.layer.cornerRadius = 6;
             hudLabel.clipsToBounds = YES;
             hudLabel.tag = 882377;
+            hudLabel.userInteractionEnabled = NO;
+        }
+        if (!hudToggleBtn) {
+            registerToggleSelector();
+            hudToggleBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+            hudToggleBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11];
+            [hudToggleBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            hudToggleBtn.layer.cornerRadius = 12;
+            hudToggleBtn.clipsToBounds = YES;
+            hudToggleBtn.tag = 882378;
+            [hudToggleBtn addTarget:hudToggleBtn
+                              action:sel_registerName("TBT_toggleHUD")
+                    forControlEvents:UIControlEventTouchUpInside];
         }
         [hudLabel removeFromSuperview];
         [win addSubview:hudLabel];
-        CGFloat top = win.safeAreaInsets.top + 6;
-        hudLabel.frame = CGRectMake(8, top, win.bounds.size.width - 16, 600);
-        hudLabel.text = @"等待 hook 触发…\n(启动高德 CarPlay 导航后自动刷新)";
+        if (hudLabel.text.length == 0) {
+            hudLabel.text = @"等待 hook 触发…\n(启动高德 CarPlay 导航后自动刷新)";
+        }
+        applyHUDLayout();
     });
 }
 
@@ -280,7 +344,7 @@ static void refreshHUD(void) {
         ensureHUD();
         if (!hudLabel) return;
         NSMutableString *t = [NSMutableString string];
-        [t appendFormat:@"✅ 高德TBT v5.5 保真修复\n"];
+        [t appendFormat:@"✅ 高德TBT v5.6 折叠HUD\n"];
         [t appendFormat:@"est×%ld trip×%ld rawType=%ld type=%ld\n",
             (long)estHits, (long)tripHits, (long)cachedRawManeuver, (long)cachedTurnType];
         [t appendFormat:@"dist=%.0f time=%.0f total=%.0f eta=%.0f\n",
@@ -309,7 +373,7 @@ static void emitTBT(NSString *trigger) {
             esc, (long)cachedTurnType, (long)cachedRawManeuver,
             cachedDist, cachedTime, cachedTotal, cachedETA, ts];
         lastJson = [NSString stringWithFormat:@"%@ | %@", trigger, json];
-        NSLog(@"[AMapTBT] v5.5 emit(%@) %@", trigger, json);
+        NSLog(@"[AMapTBT] v5.6 emit(%@) %@", trigger, json);
         sendTBTUDP(json);
         refreshHUD();
     }
@@ -390,9 +454,9 @@ static void hook_updateEstimates(id self, SEL _cmd, id estimates, id maneuver) {
             id trip = safeGet(self, @"trip");
             if (!trip) trip = safeGet(self, @"currentTrip");
             tripDump = trip ? dumpAll(trip, 900) : @"(self无trip属性)";
-            NSLog(@"[AMapTBT] v5.5 mt=%d turnId=%d est=%@", mt, (int)cachedTurnType, estDump);
-            NSLog(@"[AMapTBT] v5.5 maneuver=%@", maneuverDump);
-            NSLog(@"[AMapTBT] v5.5 route=%@", routeDump);
+            NSLog(@"[AMapTBT] v5.6 mt=%d turnId=%d est=%@", mt, (int)cachedTurnType, estDump);
+            NSLog(@"[AMapTBT] v5.6 maneuver=%@", maneuverDump);
+            NSLog(@"[AMapTBT] v5.6 route=%@", routeDump);
         }
 
         emitTBT(@"estimates");
@@ -432,7 +496,7 @@ static void hook_setInstruction(id self, SEL _cmd, id value) {
         setterHits++;
         NSString *s = flatten(value, 0);
         if (s.length > 0) cachedInstruction = s;
-        NSLog(@"[AMapTBT] v5.5 setter=[%@]", s);
+        NSLog(@"[AMapTBT] v5.6 setter=[%@]", s);
     }
 }
 
@@ -492,7 +556,7 @@ static void swizzleMethod(NSString *className, NSString *selName, IMP newImp, IM
 #pragma mark - 入口
 __attribute__((constructor)) static void AMapTBTInit(void) {
     hookStatus = [NSMutableString string];
-    NSLog(@"[AMapTBT] v5.5 dylib loaded (UDP %d)", kUDPPort);
+    NSLog(@"[AMapTBT] v5.6 dylib loaded (UDP %d)", kUDPPort);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         dlopen("/System/Library/Frameworks/CarPlay.framework/CarPlay", RTLD_LAZY);
@@ -521,7 +585,7 @@ __attribute__((constructor)) static void AMapTBTInit(void) {
                            dispatch_get_main_queue(), ^{ ensureHUD(); });
         }];
         ensureHUD();
-        NSLog(@"[AMapTBT] v5.5 hooks installed: %@", hookStatus);
+        NSLog(@"[AMapTBT] v5.6 hooks installed: %@", hookStatus);
         refreshHUD();
     });
 }
