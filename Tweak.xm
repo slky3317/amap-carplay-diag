@@ -7,23 +7,19 @@
 #include <string.h>
 
 // ============================================================
-//  高德 CarPlay TBT 抓取器 v5.1  (诊断版)
-//  v1: 证实 iOS16.2 无 metadata 通道
-//  v2: hook CPManeuver 抓到真实 TBT（859m寺慈线 / 指令←）
-//  v3: +UDP 发送，但误删 setter hook
-//  v4: 恢复 setter hook，但 length>1 把单字符指令"←"当空值过滤
-//  v5: length>1 → length>0；HUD 分项诊断
-//  v5.1【核心修复】numOf 用 NSInvocation 取 NSMeasurement.doubleValue
-//       —— v5 用 performSelector 取 C double 标量恒失败 → dist=-1
-//       实测原始数据 value:174/130/87 unit:m 是真值，只是没取出来
-//  v5.1【诊断增强】转储 maneuver / estimates 对象内部 ivar，
-//       一次装机即可定位 instruction 到底藏在哪个字段
+//  高德 CarPlay TBT 抓取器 v5.2
+//  v5.1: 修好距离（NSInvocation 取 NSMeasurement.doubleValue），仪表已显示 32m
+//  v5.2: 根据 HUD 转储发现 —— 指令藏在 CPManeuver 的
+//        instructionVariants / attributedInstructionVariants（数组套 NSAttributedString）
+//        转向图标在 symbolSet(CPImageSet)，type=255 是高德自定义图标不是标准枚举
+//        【新增】flatten 递归展开字符串/富文本/数组/字典，取真实中文指令
+//        【新增】dump symbolSet 内部图像，定位转向箭头
 // ============================================================
 
-static NSString *const kTitle = @"高德TBT v5.1 诊断";
+static NSString *const kTitle = @"高德TBT v5.2 诊断";
 static const int kUDPPort = 8899;
 
-#pragma mark - 全局状态（分项诊断）
+#pragma mark - 全局状态
 static UILabel *hudLabel = nil;
 
 static NSInteger setterHits = 0;
@@ -34,14 +30,13 @@ static NSString *estRawInst = @"-";
 static NSInteger typeHits = 0;
 static NSInteger lastType = -1;
 
-// v5.1 对象内部转储
 static NSString *maneuverDump = @"(未dump)";
 static NSString *estimatesDump = @"(未dump)";
+static NSString *variantsText = @"(未提取)";
+static NSString *symbolDump = @"(未dump)";
 
-// hook 安装状态
 static NSMutableString *hookStatus = nil;
 
-// 实际发包用
 static NSString *cachedInstruction = @"-";
 static NSInteger cachedTurnType = -1;
 static double cachedDist = -1;
@@ -68,8 +63,33 @@ static NSString *strOf(id obj) {
     return [obj description];
 }
 
-// 【v5.1 核心修复】取数值：兼容 NSMeasurement(doubleValue 返回 C double)
-// 以及 NSNumber / 返回对象型 doubleValue 的情况
+// 【v5.2 核心】递归展开：NSString / NSAttributedString / NSNumber / NSArray / NSDictionary
+// 把 "U8fdb\U5165" 这类 description 转义还原成真实中文「进入」
+static NSString *flatten(id obj, int depth) {
+    if (!obj || depth > 5) return @"";
+    if ([obj isKindOfClass:[NSString class]]) return (NSString *)obj;
+    if ([obj isKindOfClass:[NSAttributedString class]]) return [(NSAttributedString *)obj string];
+    if ([obj isKindOfClass:[NSNumber class]]) return [(NSNumber *)obj stringValue];
+    if ([obj isKindOfClass:[NSArray class]]) {
+        NSMutableArray *parts = [NSMutableArray array];
+        for (id x in (NSArray *)obj) {
+            NSString *s = flatten(x, depth + 1);
+            if (s.length > 0) [parts addObject:s];
+        }
+        return [parts componentsJoinedByString:@"|"];
+    }
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSMutableArray *parts = [NSMutableArray array];
+        for (id k in (NSDictionary *)obj) {
+            NSString *s = flatten([(NSDictionary *)obj objectForKey:k], depth + 1);
+            if (s.length > 0) [parts addObject:s];
+        }
+        return [parts componentsJoinedByString:@"|"];
+    }
+    return [obj description];
+}
+
+// NSMeasurement → double（v5.1 已验证可用）
 static double numOf(id obj) {
     if (!obj) return -1;
     if ([obj isKindOfClass:[NSNumber class]]) return [(NSNumber *)obj doubleValue];
@@ -78,7 +98,6 @@ static double numOf(id obj) {
         NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
         const char *ret = [sig methodReturnType];
         if (ret && strcmp(ret, "d") == 0) {
-            // NSMeasurement.doubleValue → C double（v5 用 performSelector 取不到）
             NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
             [inv setSelector:sel];
             [inv invokeWithTarget:obj];
@@ -94,7 +113,7 @@ static double numOf(id obj) {
     return -1;
 }
 
-// 【v5.1 诊断】转储对象内部对象型 ivar（只取 '@' 类型，避免非对象 ivar 崩溃）
+// 转储对象内部对象型 ivar，用 flatten 展开（避免中文变 \U 转义）
 static NSString *dumpObject(id obj) {
     if (!obj) return @"(nil)";
     NSMutableString *s = [NSMutableString string];
@@ -109,13 +128,13 @@ static NSString *dumpObject(id obj) {
         id val = nil;
         @try { val = object_getIvar(obj, ivars[i]); }
         @catch (__unused NSException *e) { val = @"<读取失败>"; }
-        NSString *vs = strOf(val);
-        if (vs.length > 22) vs = [[vs substringToIndex:22] stringByAppendingString:@"…"];
+        NSString *vs = flatten(val, 0);
+        if (vs.length > 40) vs = [[vs substringToIndex:40] stringByAppendingString:@"…"];
         [s appendFormat:@"%@=%@  ", name, vs];
     }
     free(ivars);
     if (s.length == 0) [s appendFormat:@"<%@ 无对象ivar>", NSStringFromClass([obj class])];
-    if (s.length > 360) s = [NSMutableString stringWithString:[s substringToIndex:360]];
+    if (s.length > 500) s = [NSMutableString stringWithString:[s substringToIndex:500]];
     return s;
 }
 
@@ -188,7 +207,7 @@ static void ensureHUD(void) {
         [hudLabel removeFromSuperview];
         [win addSubview:hudLabel];
         CGFloat top = win.safeAreaInsets.top + 6;
-        hudLabel.frame = CGRectMake(8, top, win.bounds.size.width - 16, 420);
+        hudLabel.frame = CGRectMake(8, top, win.bounds.size.width - 16, 460);
         hudLabel.text = @"等待 hook 触发…\n(启动高德 CarPlay 导航后自动刷新)";
     });
 }
@@ -198,16 +217,16 @@ static void refreshHUD(void) {
         ensureHUD();
         if (!hudLabel) return;
         NSMutableString *t = [NSMutableString string];
-        [t appendFormat:@"✅ 高德TBT v5.1 诊断\n"];
-        [t appendFormat:@"setter×%ld [%@]\n", (long)setterHits, setterRaw];
-        [t appendFormat:@"estimates×%ld\n  dist=%@\n", (long)estHits, estRawDist];
-        [t appendFormat:@"type×%ld = %ld\n", (long)typeHits, (long)lastType];
-        [t appendFormat:@"━━ 发包 ━━\n"];
-        [t appendFormat:@"×%ld 指令:%@ type:%ld 距:%.0fm\n",
-            (long)sentCount, cachedInstruction, (long)cachedTurnType, cachedDist];
+        [t appendFormat:@"✅ 高德TBT v5.2 诊断\n"];
+        [t appendFormat:@"est×%ld dist=%@ type×%ld=%ld\n",
+            (long)estHits, estRawDist, (long)typeHits, (long)lastType];
+        [t appendFormat:@"指令展开: %@\n", variantsText];
+        [t appendFormat:@"━━ 发包 ×%ld ━━\n", (long)sentCount];
+        [t appendFormat:@"指令:%@ type:%ld 距:%.0fm\n",
+            cachedInstruction, (long)cachedTurnType, cachedDist];
         [t appendFormat:@"%@\n", lastJson];
+        [t appendFormat:@"━━ symbol ━━\n%@\n", symbolDump];
         [t appendFormat:@"━━ maneuver ━━\n%@\n", maneuverDump];
-        [t appendFormat:@"━━ estimates ━━\n%@\n", estimatesDump];
         hudLabel.text = t;
     });
 }
@@ -223,70 +242,73 @@ static void emitTBT(NSString *trigger) {
             @"{\"inst\":\"%@\",\"type\":%ld,\"dist\":%.0f,\"src\":\"amap\",\"ts\":%lld}",
             esc, (long)cachedTurnType, cachedDist, ts];
         lastJson = [NSString stringWithFormat:@"来源:%@ | %@", trigger, json];
-        NSLog(@"[AMapTBT] v5.1 emit(%@) json=%@", trigger, json);
+        NSLog(@"[AMapTBT] v5.2 emit(%@) json=%@", trigger, json);
         sendTBTUDP(json);
         refreshHUD();
     }
 }
 
 #pragma mark - Hook 实现
-
-// CPNavigationSession / CPMapTemplate: updateTravelEstimates:forManeuver:
 static void hook_updateEstimates(id self, SEL _cmd, id estimates, id maneuver) {
     @autoreleasepool {
         estHits++;
         id distObj = safeGet(estimates, @"distanceRemaining");
-        double dist = numOf(distObj);           // 【v5.1 修复】真实距离
-        estRawDist = (dist >= 0) ? [NSString stringWithFormat:@"%.0fm ←%@", dist, NSStringFromClass([distObj class])]
-                                 : strOf(distObj);
+        double dist = numOf(distObj);
+        estRawDist = (dist >= 0) ? [NSString stringWithFormat:@"%.0fm", dist] : strOf(distObj);
 
-        // 【v5.1 诊断】首次转储对象内部，定位 instruction 字段
+        // 【v5.2 核心】从 variants 提取真实中文指令
+        NSString *iv = flatten(safeGet(maneuver, @"instructionVariants"), 0);
+        NSString *aiv = flatten(safeGet(maneuver, @"attributedInstructionVariants"), 0);
+        NSString *best = iv.length >= aiv.length ? iv : aiv;   // 取信息量更大的
+        if (best.length > 0) {
+            variantsText = best.length > 60 ? [best substringToIndex:60] : best;
+            cachedInstruction = best;
+        }
+
+        // 首次转储 maneuver / symbolSet / estimates
         if ([maneuverDump isEqualToString:@"(未dump)"]) {
             maneuverDump = dumpObject(maneuver);
-            NSLog(@"[AMapTBT] v5.1 maneuver dump: %@", maneuverDump);
+            id sym = safeGet(maneuver, @"symbolSet");
+            symbolDump = sym ? dumpObject(sym) : @"(symbolSet=nil)";
+            // 再取 attributedInstruction/instruction 原始值兜底
+            NSString *rawI = flatten(safeGet(maneuver, @"instruction"), 0);
+            NSString *rawA = flatten(safeGet(maneuver, @"attributedInstruction"), 0);
+            if (best.length == 0 && rawA.length > 0) {
+                variantsText = rawA; cachedInstruction = rawA;
+            } else if (best.length == 0 && rawI.length > 0) {
+                variantsText = rawI; cachedInstruction = rawI;
+            }
+            NSLog(@"[AMapTBT] v5.2 maneuver dump: %@", maneuverDump);
+            NSLog(@"[AMapTBT] v5.2 symbol dump: %@", symbolDump);
         }
         if ([estimatesDump isEqualToString:@"(未dump)"]) {
             estimatesDump = dumpObject(estimates);
-            NSLog(@"[AMapTBT] v5.1 estimates dump: %@", estimatesDump);
         }
-
-        NSString *instruction = strOf(safeGet(maneuver, @"instruction"));
-        NSString *attributed = strOf(safeGet(maneuver, @"attributedInstruction"));
-        NSString *inst = (instruction.length > 0) ? instruction : attributed;
-        estRawInst = inst;
 
         if (dist >= 0) cachedDist = dist;
-        if (inst.length > 0 && ![inst isEqualToString:@"-"]) {
-            cachedInstruction = inst;
-        }
-        NSLog(@"[AMapTBT] v5.1 estimates dist=%.0f inst=%@", dist, inst);
+        NSLog(@"[AMapTBT] v5.2 estimates dist=%.0f inst=%@", dist, cachedInstruction);
         emitTBT(@"estimates");
     }
 }
 
-// CPManeuver: setInstruction: / setAttributedInstruction:
 static void hook_setInstruction(id self, SEL _cmd, id value) {
     @autoreleasepool {
-        NSString *s = strOf(value);
+        NSString *s = flatten(value, 0);
         setterHits++;
         setterRaw = (s.length > 0) ? s : @"(空)";
-        if ([maneuverDump isEqualToString:@"(未dump)"]) {
-            maneuverDump = dumpObject(self);
-        }
-        if (s.length > 0 && ![s isEqualToString:@"-"]) {
-            cachedInstruction = s;
-        }
-        NSLog(@"[AMapTBT] v5.1 setter指令=[%@]", s);
+        if (s.length > 0 && ![s isEqualToString:@"-"]) cachedInstruction = s;
+        if ([maneuverDump isEqualToString:@"(未dump)"]) maneuverDump = dumpObject(self);
+        NSLog(@"[AMapTBT] v5.2 setter指令=[%@]", s);
         emitTBT(@"setter");
     }
 }
 
-// CPManeuver: setManeuverType:
 static void hook_setManeuverType(id self, SEL _cmd, NSInteger type) {
     typeHits++;
     lastType = type;
-    cachedTurnType = type;
-    NSLog(@"[AMapTBT] v5.1 maneuverType=%ld", (long)type);
+    // 不再直接当有效 type 用：高德 type=255 是自定义图标
+    if (type >= 0 && type <= 30) cachedTurnType = type;
+    NSLog(@"[AMapTBT] v5.2 maneuverType=%ld", (long)type);
     refreshHUD();
 }
 
@@ -307,7 +329,7 @@ static void swizzleMethod(NSString *className, NSString *selName, IMP newImp) {
     }
     const char *types = method_getTypeEncoding(m);
     if (class_addMethod(cls, sel, newImp, types)) {
-        // 父类方法，子类新增覆盖
+        // 父类方法，子类覆盖
     } else {
         method_setImplementation(m, newImp);
     }
@@ -318,7 +340,7 @@ static void swizzleMethod(NSString *className, NSString *selName, IMP newImp) {
 #pragma mark - 入口
 __attribute__((constructor)) static void AMapTBTInit(void) {
     hookStatus = [NSMutableString string];
-    NSLog(@"[AMapTBT] v5.1 dylib loaded (UDP %d)", kUDPPort);
+    NSLog(@"[AMapTBT] v5.2 dylib loaded (UDP %d)", kUDPPort);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         dlopen("/System/Library/Frameworks/CarPlay.framework/CarPlay", RTLD_LAZY);
@@ -335,7 +357,7 @@ __attribute__((constructor)) static void AMapTBTInit(void) {
                            dispatch_get_main_queue(), ^{ ensureHUD(); });
         }];
         ensureHUD();
-        NSLog(@"[AMapTBT] v5.1 hooks installed: %@", hookStatus);
+        NSLog(@"[AMapTBT] v5.2 hooks installed: %@", hookStatus);
         refreshHUD();
     });
 }
