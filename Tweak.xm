@@ -7,16 +7,17 @@
 #include <string.h>
 
 // ============================================================
-//  高德 CarPlay TBT 抓取器 v5.3 —— 全量导航数据诊断
-//  v5.2: 从 instructionVariants 提取真实中文指令（已验证）
-//  v5.3: 目标 = 摸清高德是否有 ETA / 剩余总距离 / 剩余时间
-//        【新增】dumpAll 转储所有 ivar（含 double/int 标量）
-//        【新增】dump CPTrip / CPRoute / routeChoices 结构
-//        【新增】hook updateTravelEstimates:forTrip:（若存在）
-//        【新增】尽力取 timeRemaining，发包增加 time/total 字段
+//  高德 CarPlay TBT 抓取器 v5.4 —— 转向箭头修复 + 全量导航数据
+//  v5.3: 全量 dump 找到 maneuverType=<C>(unsigned char) 与 routeChoices
+//  v5.4:
+//    【修复转向】KVC/ivar 直读 maneuverType 真值(0-30)，按 CarPlay 枚举映射成车机 turnId
+//    【修复 type=255】不再用 NSInteger 读 setManeuverType: 参数(读错位)
+//    【深挖 ETA】dump CPRouteChoice.expectedTravelTime(全程预计用时) + route.totalDistance
+//    【深挖 total】dump routeChoices / initialTravelEstimates 全部字段
+//    【保留】指令文字(v5.2)、距离(v5.1)、symbolSet、estimates 全量 dump
 // ============================================================
 
-static NSString *const kTitle = @"高德TBT v5.3 全量诊断";
+static NSString *const kTitle = @"高德TBT v5.4 转向修复+全量";
 static const int kUDPPort = 8899;
 
 #pragma mark - 全局状态
@@ -32,12 +33,15 @@ static NSString *estDump = @"(未dump)";
 static NSString *maneuverDump = @"(未dump)";
 static NSString *tripDump = @"(未dump)";
 static NSString *symbolDump = @"(未dump)";
+static NSString *routeDump = @"(未dump)";
 
 static NSString *cachedInstruction = @"-";
-static NSInteger cachedTurnType = -1;
+static NSInteger cachedTurnType = -1;      // 已映射成车机 turnId
+static NSInteger cachedRawManeuver = -1;   // CarPlay 原始 maneuverType(0~30)
 static double cachedDist = -1;
 static double cachedTime = -1;
 static double cachedTotal = -1;
+static double cachedETA = -1;              // 全程预计剩余秒
 
 static NSInteger sentCount = 0;
 static NSString *lastJson = @"尚未发送";
@@ -52,6 +56,16 @@ static id safeGet(id obj, NSString *selName) {
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
     return [obj performSelector:sel];
 #pragma clang diagnostic pop
+}
+
+// KVC 读标量(会装箱成 NSNumber)，专治 unsigned char / double / int ivar
+static double numKVC(id obj, NSString *key) {
+    if (!obj) return -1;
+    id v = nil;
+    @try { v = [obj valueForKey:key]; }
+    @catch (__unused NSException *e) { return -1; }
+    if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v doubleValue];
+    return -1;
 }
 
 static NSString *strOf(id obj) {
@@ -86,7 +100,7 @@ static NSString *flatten(id obj, int depth) {
     return [obj description];
 }
 
-// 按返回类型正确取数值（NSMeasurement / NSNumber / double / NSTimeInterval）
+// 按返回类型正确取数值（NSMeasurement / NSNumber）
 static double numOf(id obj) {
     if (!obj) return -1;
     if ([obj isKindOfClass:[NSNumber class]]) return [(NSNumber *)obj doubleValue];
@@ -106,7 +120,43 @@ static double numOf(id obj) {
     return -1;
 }
 
-// 【v5.3 核心】转储所有 ivar，含对象 + double/int/bool 标量
+// 【v5.4 核心1】读 CPManeuver.maneuverType 真值
+//  ivar 编码是 'C'(unsigned char)，performSelector 按 NSInteger 读会得到 255 垃圾；
+//  用 KVC 装箱 或 直接按 unsigned char 读 ivar 偏移。
+static int maneuverTypeOf(id maneuver) {
+    if (!maneuver) return -1;
+    // 1) KVC 优先（CPManeuver 有公开 maneuverType 属性）
+    double k = numKVC(maneuver, @"maneuverType");
+    if (k >= 0 && k < 256) return (int)k;
+    // 2) ivar 直按 unsigned char 读
+    Ivar iv = class_getInstanceVariable([maneuver class], "maneuverType");
+    if (!iv) iv = class_getInstanceVariable([maneuver class], "_maneuverType");
+    if (iv) {
+        void *base = (__bridge void *)maneuver;
+        unsigned char c = *((unsigned char *)(base + ivar_getOffset(iv)));
+        return (int)c;
+    }
+    return -1;
+}
+
+// 【v5.4 核心2】CarPlay CPManeuverType(0~30) -> 车机 turnId
+//  车机 turnId: 0x66左 0x67右 0x68靠左 0x69靠右 0x6a掉头左 0x6b掉头右
+//               0x6d直行 0x6f出口左 0x70出口右 0x73环岛
+static int cpTypeToTurnId(int t) {
+    switch (t) {
+        case 1: case 3: case 5: case 8: case 10:  return 0x66; // 左/靠左/并左/进左
+        case 2: case 4: case 6: case 9: case 11:  return 0x67; // 右/靠右/并右/进右
+        case 7: case 12: case 0:                return 0x6d; // 中/继续/无 = 直行
+        case 13:                                 return 0x6a; // 掉头左
+        case 14:                                 return 0x6b; // 掉头右
+        case 15: case 16:                        return 0x73; // 环岛
+        case 17:                                 return 0x6c; // 分叉左
+        case 18:                                 return 0x6d; // 分叉右(近似)
+        default:                                 return -1;
+    }
+}
+
+// 转储所有 ivar，含对象 + 全标量(unsigned/signed char/int/double)
 static NSString *dumpAll(id obj, int maxLen) {
     if (!obj) return @"(nil)";
     NSMutableString *s = [NSMutableString string];
@@ -124,19 +174,17 @@ static NSString *dumpAll(id obj, int maxLen) {
             @try { val = object_getIvar(obj, ivars[i]); }
             @catch (__unused NSException *e) { val = @"<err>"; }
             vs = flatten(val, 0);
-        } else if (t == 'd' || t == 'f') {
-            // KVC 取标量会装箱成 NSNumber
-            id val = nil;
-            @try { val = [obj valueForKey:name]; } @catch (__unused NSException *e) {}
-            vs = val ? strOf(val) : @"?";
-        } else if (t == 'i' || t == 'l' || t == 'q' || t == 'I' || t == 'L' || t == 'Q' || t == 's' || t == 'B' || t == 'c') {
+        } else if (t == 'd' || t == 'f' || t == 'i' || t == 'l' || t == 'q' ||
+                   t == 'I' || t == 'L' || t == 'Q' || t == 's' || t == 'B' ||
+                   t == 'c' || t == 'C') {
+            // KVC 对 char/unsigned char/double 都会装箱成 NSNumber
             id val = nil;
             @try { val = [obj valueForKey:name]; } @catch (__unused NSException *e) {}
             vs = val ? strOf(val) : @"?";
         } else {
             vs = [NSString stringWithFormat:@"<%c>", t];
         }
-        if (vs.length > 40) vs = [[vs substringToIndex:40] stringByAppendingString:@"…"];
+        if (vs.length > 60) vs = [[vs substringToIndex:60] stringByAppendingString:@"…"];
         [s appendFormat:@"%@=%@  ", name, vs];
         if (s.length > maxLen) break;
     }
@@ -224,13 +272,14 @@ static void refreshHUD(void) {
         ensureHUD();
         if (!hudLabel) return;
         NSMutableString *t = [NSMutableString string];
-        [t appendFormat:@"✅ 高德TBT v5.3 全量诊断\n"];
-        [t appendFormat:@"est×%ld trip×%ld type×%ld=%ld\n",
-            (long)estHits, (long)tripHits, (long)typeHits, (long)lastType];
-        [t appendFormat:@"dist=%.0f time=%.0f total=%.0f\n",
-            cachedDist, cachedTime, cachedTotal];
+        [t appendFormat:@"✅ 高德TBT v5.4 转向修复\n"];
+        [t appendFormat:@"est×%ld trip×%ld rawType=%ld type=%ld\n",
+            (long)estHits, (long)tripHits, (long)cachedRawManeuver, (long)cachedTurnType];
+        [t appendFormat:@"dist=%.0f time=%.0f total=%.0f eta=%.0f\n",
+            cachedDist, cachedTime, cachedTotal, cachedETA];
         [t appendFormat:@"指令:%@\n", cachedInstruction];
         [t appendFormat:@"━━ 发包×%ld ━━\n%@\n", (long)sentCount, lastJson];
+        [t appendFormat:@"━━ route ━━\n%@\n", routeDump];
         [t appendFormat:@"━━ estimates ━━\n%@\n", estDump];
         [t appendFormat:@"━━ maneuver ━━\n%@\n", maneuverDump];
         [t appendFormat:@"━━ symbolSet ━━\n%@\n", symbolDump];
@@ -246,15 +295,45 @@ static void emitTBT(NSString *trigger) {
         NSString *esc = [[inst stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
                           stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
         long long ts = (long long)([[NSDate date] timeIntervalSince1970] * 1000);
-        // 增加 time(剩余秒) / total(剩余总距离m) / type(转向)
+        // type = 车机 turnId(0x66左/0x67右/0x6d直行...)；rawType = CarPlay 原值(诊断)
         NSString *json = [NSString stringWithFormat:
-            @"{\"inst\":\"%@\",\"type\":%ld,\"dist\":%.0f,\"time\":%.0f,\"total\":%.0f,\"src\":\"amap\",\"ts\":%lld}",
-            esc, (long)cachedTurnType, cachedDist, cachedTime, cachedTotal, ts];
+            @"{\"inst\":\"%@\",\"type\":%ld,\"raw\":%ld,\"dist\":%.0f,\"time\":%.0f,\"total\":%.0f,\"eta\":%.0f,\"src\":\"amap\",\"ts\":%lld}",
+            esc, (long)cachedTurnType, (long)cachedRawManeuver,
+            cachedDist, cachedTime, cachedTotal, cachedETA, ts];
         lastJson = [NSString stringWithFormat:@"%@ | %@", trigger, json];
-        NSLog(@"[AMapTBT] v5.3 emit(%@) %@", trigger, json);
+        NSLog(@"[AMapTBT] v5.4 emit(%@) %@", trigger, json);
         sendTBTUDP(json);
         refreshHUD();
     }
+}
+
+#pragma mark - 深挖 routeChoices：CPRouteChoice.expectedTravelTime = 真实全程时间
+static void digRoutes(id trip) {
+    NSMutableString *r = [NSMutableString string];
+    id choices = nil;
+    @try { choices = [trip valueForKey:@"routeChoices"]; } @catch (__unused NSException *e) {}
+    if ([choices isKindOfClass:[NSArray class]]) {
+        int idx = 0;
+        for (id rc in (NSArray *)choices) {
+            double ett = numKVC(rc, @"expectedTravelTime");       // 全程预计用时(秒)
+            NSString *desc = strOf(safeGet(rc, @"routeDescription"));
+            NSString *ud = flatten(safeGet(rc, @"userInfo"), 0);
+            [r appendFormat:@"#%d ett=%.0f desc=%@ info=%@  ", idx, ett, desc, ud];
+            if (ett > 0 && cachedETA < 0) cachedETA = ett;
+            // 内层 CPRoute 的总距离
+            id route = safeGet(rc, @"route");
+            if (route) {
+                double rd = numKVC(route, @"distance");
+                [r appendFormat:@"route.dist=%.0f ", rd];
+            }
+            idx++;
+            if (idx >= 4) break;
+        }
+    } else {
+        [r appendFormat:@"routeChoices=%@", choices ? strOf(choices) : @"nil"];
+    }
+    if (r.length == 0) [r appendString:@"(无 routeChoices)"];
+    routeDump = r;
 }
 
 #pragma mark - Hook: forManeuver（机动级）
@@ -262,19 +341,18 @@ static void hook_updateEstimates(id self, SEL _cmd, id estimates, id maneuver) {
     @autoreleasepool {
         estHits++;
 
-        // 距离（已验证）
+        // 距离（已验证 v5.1）
         id distObj = safeGet(estimates, @"distanceRemaining");
         double dist = numOf(distObj);
         if (dist >= 0) cachedDist = dist;
 
-        // 【v5.3 尽力取】timeRemaining（剩余时间）
-        id timeObj = safeGet(estimates, @"timeRemaining");
-        double time = numOf(timeObj);
-        if (time < 0) {
-            NSNumber *n = safeGet(estimates, @"timeRemaining");
-            if ([n isKindOfClass:[NSNumber class]]) time = n.doubleValue;
+        // 【v5.4 修复转向】从 maneuver 对象直读 maneuverType 真值 + 映射车机 turnId
+        int mt = maneuverTypeOf(maneuver);
+        if (mt >= 0 && mt <= 30) {
+            cachedRawManeuver = mt;
+            int tid = cpTypeToTurnId(mt);
+            if (tid > 0) cachedTurnType = tid;
         }
-        if (time >= 0) cachedTime = time;
 
         // 指令（v5.2 已验证）
         NSString *iv = flatten(safeGet(maneuver, @"instructionVariants"), 0);
@@ -284,42 +362,47 @@ static void hook_updateEstimates(id self, SEL _cmd, id estimates, id maneuver) {
         if (best.length == 0) best = flatten(safeGet(maneuver, @"instruction"), 0);
         if (best.length > 0) cachedInstruction = best;
 
-        // 首次全量转储
-        if ([estDump isEqualToString:@"(未dump)"]) {
-            estDump = dumpAll(estimates, 500);
-            maneuverDump = dumpAll(maneuver, 700);
-            id sym = safeGet(maneuver, @"symbolSet");
-            symbolDump = sym ? dumpAll(sym, 300) : @"(symbolSet=nil)";
-            // trip 结构：self 可能是 CPNavigationSession / CPMapTemplate
+        // ETA 深挖（首次）
+        if ([routeDump isEqualToString:@"(未dump)"]) {
             id trip = safeGet(self, @"trip");
             if (!trip) trip = safeGet(self, @"currentTrip");
-            tripDump = trip ? dumpAll(trip, 800) : @"(self无trip属性)";
-            NSLog(@"[AMapTBT] v5.3 estimates=%@", estDump);
-            NSLog(@"[AMapTBT] v5.3 maneuver=%@", maneuverDump);
-            NSLog(@"[AMapTBT] v5.3 symbol=%@", symbolDump);
-            NSLog(@"[AMapTBT] v5.3 trip=%@", tripDump);
+            if (trip) digRoutes(trip);
         }
 
-        NSLog(@"[AMapTBT] v5.3 est dist=%.0f time=%.0f inst=%@", dist, time, cachedInstruction);
+        // 首次全量转储
+        if ([estDump isEqualToString:@"(未dump)"]) {
+            estDump = dumpAll(estimates, 600);
+            maneuverDump = dumpAll(maneuver, 1200);
+            id sym = safeGet(maneuver, @"symbolSet");
+            symbolDump = sym ? dumpAll(sym, 500) : @"(symbolSet=nil)";
+            id trip = safeGet(self, @"trip");
+            if (!trip) trip = safeGet(self, @"currentTrip");
+            tripDump = trip ? dumpAll(trip, 900) : @"(self无trip属性)";
+            NSLog(@"[AMapTBT] v5.4 mt=%d turnId=%d est=%@", mt, (int)cachedTurnType, estDump);
+            NSLog(@"[AMapTBT] v5.4 maneuver=%@", maneuverDump);
+            NSLog(@"[AMapTBT] v5.4 route=%@", routeDump);
+        }
+
         emitTBT(@"estimates");
     }
 }
 
-#pragma mark - Hook: forTrip（全程级，若存在）
+#pragma mark - Hook: forTrip（全程级）
 static void hook_updateEstimatesTrip(id self, SEL _cmd, id estimates, id trip) {
     @autoreleasepool {
         tripHits++;
-        id distObj = safeGet(estimates, @"distanceRemaining");
-        double d = numOf(distObj);
-        if (d >= 0) cachedTotal = d;
-        id timeObj = safeGet(estimates, @"timeRemaining");
-        double tm = numOf(timeObj);
-        if (tm >= 0) cachedTime = tm;
+        // 全程剩余距离(若 estimates 真带)
+        double d = numOf(safeGet(estimates, @"distanceRemaining"));
+        if (d > 2 && d >= cachedDist) cachedTotal = d;  // 过滤假值 2
+        // 全程预计时间
+        double tm = numKVC(estimates, @"timeRemaining");
+        if (tm > 0 && cachedETA < 0) cachedETA = tm;
+        // 深挖 routeChoices
+        if (trip) digRoutes(trip);
         if ([tripDump isEqualToString:@"(未dump)"] || tripHits == 1) {
             tripDump = [NSString stringWithFormat:@"trip=%@ | est=%@",
-                        trip ? dumpAll(trip, 500) : @"nil", dumpAll(estimates, 400)];
+                        trip ? dumpAll(trip, 600) : @"nil", dumpAll(estimates, 500)];
         }
-        NSLog(@"[AMapTBT] v5.3 forTrip dist=%.0f time=%.0f", d, tm);
         emitTBT(@"forTrip");
     }
 }
@@ -329,16 +412,14 @@ static void hook_setInstruction(id self, SEL _cmd, id value) {
         setterHits++;
         NSString *s = flatten(value, 0);
         if (s.length > 0) cachedInstruction = s;
-        NSLog(@"[AMapTBT] v5.3 setter=[%@]", s);
+        NSLog(@"[AMapTBT] v5.4 setter=[%@]", s);
     }
 }
 
 static void hook_setManeuverType(id self, SEL _cmd, NSInteger type) {
+    // 仅计数，不采信（参数按 NSInteger 读会错位成 255，真值从对象读）
     typeHits++;
     lastType = type;
-    if (type >= 0 && type <= 30) cachedTurnType = type;
-    NSLog(@"[AMapTBT] v5.3 maneuverType=%ld", (long)type);
-    refreshHUD();
 }
 
 #pragma mark - Hook 安装
@@ -368,7 +449,7 @@ static void swizzleMethod(NSString *className, NSString *selName, IMP newImp) {
 #pragma mark - 入口
 __attribute__((constructor)) static void AMapTBTInit(void) {
     hookStatus = [NSMutableString string];
-    NSLog(@"[AMapTBT] v5.3 dylib loaded (UDP %d)", kUDPPort);
+    NSLog(@"[AMapTBT] v5.4 dylib loaded (UDP %d)", kUDPPort);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         dlopen("/System/Library/Frameworks/CarPlay.framework/CarPlay", RTLD_LAZY);
@@ -387,7 +468,7 @@ __attribute__((constructor)) static void AMapTBTInit(void) {
                            dispatch_get_main_queue(), ^{ ensureHUD(); });
         }];
         ensureHUD();
-        NSLog(@"[AMapTBT] v5.3 hooks installed: %@", hookStatus);
+        NSLog(@"[AMapTBT] v5.4 hooks installed: %@", hookStatus);
         refreshHUD();
     });
 }
